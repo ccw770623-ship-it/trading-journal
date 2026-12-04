@@ -46,7 +46,7 @@ trading-journal/
 | 字型 | Google Fonts：Noto Sans TC，粗體 700 與 900 |
 | 資料保存 | Firebase Firestore（雲端同步，內建離線快取）；未設定時使用瀏覽器 `localStorage` |
 | 登入 | Firebase Authentication（Google 登入） |
-| 路由 | History API：`/`、`/trades`、`/new`、`/stats`、`/settings` |
+| 路由 | History API：`/`、`/trades`、`/new`、`/play`、`/stats`、`/settings` |
 | PWA | Web App Manifest、Service Worker |
 | 部署 | Vercel 靜態網站 |
 
@@ -142,6 +142,7 @@ Vercel 部署時會自動執行這個檢查；檢查失敗時會中止部署。
 | K 線圖上傳、壓縮與標註 | 「K 線圖與標註」：`chartZone`、`handleImage`、`compressImage`、`drawMarksInto`；雲端圖片載入：`imgTag`、`hydrateImages` |
 | 交易詳情面板 | 「詳情」：`openDetail` |
 | 策略分析 | 「分析」：`viewStats`、`groupTable` |
+| 打擊頁（當沖下單流程，棒球遊戲化） | 「打擊」：`viewPlay`、`zoneCalc`（停損＝引線 ±2 tick、停利＝最低盈虧比）、`swing`；商品 tick 預設在 `TICK_DEFAULTS` |
 | 設定、CSV 匯出、登出 | 「設定」：`viewSettings`、`bindSettings` |
 | PWA 安裝按鈕、Service Worker 註冊 | 「PWA」 |
 
@@ -164,3 +165,11 @@ Vercel 部署時會自動執行這個檢查；檢查失敗時會中止部署。
 - Firebase 程式庫從 `www.gstatic.com` 動態載入（版本在 `app.js` 的 `FB_VER`），Service Worker 會快取，所以第一次開啟之後離線也能啟動
 
 部署後可以用電腦版 Chrome 開啟網站，在 DevTools 的「Application → Manifest」再確認一次。
+
+## 打擊頁（/play）
+
+把當沖下單流程做成棒球：熱身（TPO、前一日開高低收、超級趨勢，4H／1H 多空）→ 一壘（價格收到 15 分鐘上下邊界）→ 二壘（1 分鐘慣性改變）→ 三壘（破底翻／假突破／實體 K 突破回測，且慣性正確）→ 打擊（前一根 K 有下引線做多／上引線做空，停損設在引線外 2 tick，盈虧比未達門檻不能揮棒）。
+
+- 每一壘都要依序完成；任何一壘都可以「出局」放棄這次機會，三出局換下一局。
+- 當天的盤前設定、壘包、出局數存在這台裝置的 `localStorage`（key：`tj-play`），隔天自動清空；這部分不會跨裝置同步。
+- 揮棒會建立一筆「持倉中」的交易（存在雲端、會同步），欄位 `routine` 記錄整個流程，分析頁會依標準圖統計勝率。

@@ -17,7 +17,7 @@ async function loadFirebase(){
  * 區段索引（搜尋「=====」即可跳轉）：
  *   常數、狀態、工具、計算、儲存（localStorage）、導覽與路由、共用元件、
  *   總覽、交易列表、表單（三步驟：進場／風控／復盤）、K 線圖與標註、
- *   詳情、分析、設定、PWA、啟動
+ *   詳情、分析、打擊（當沖下單流程）、設定、PWA、啟動
  * 資料：登入 Google 後存在 Firebase Firestore（跨裝置同步）；
  *       未設定 Firebase 或選擇不登入時，存在瀏覽器 localStorage。
  */
@@ -366,7 +366,7 @@ function normalize(t){
   return d;
 }
 /* 路由：每個頁面有自己的網址，重新整理不會跑回首頁 */
-const ROUTES = {home:'/', list:'/trades', form:'/new', stats:'/stats', settings:'/settings'};
+const ROUTES = {home:'/', list:'/trades', form:'/new', play:'/play', stats:'/stats', settings:'/settings'};
 const viewFromPath = p => (Object.entries(ROUTES).find(([,path]) => path === p.replace(/\/+$/,'') ) || ['home'])[0];
 function syncUrl(view, replace){
   const path = ROUTES[view] || '/';
@@ -414,6 +414,7 @@ function render(force){
   app.classList.toggle('withbar', S.view === 'form');
   if (S.view === 'form'){ if (force) renderForm(); return; }
   if (S.view === 'settings' && !force) return;
+  if (S.view === 'play'){ if (force || !app.querySelector('.score')){ app.innerHTML = viewPlay(); updatePlayLive(); } return; }
   app.innerHTML = S.view === 'home' ? viewHome() : S.view === 'list' ? viewList() : S.view === 'stats' ? viewStats() : viewSettings();
   if (S.view === 'settings') bindSettings();
   const mu = $('#migUp'); if (mu) mu.onclick = migrateLocal;
@@ -928,6 +929,14 @@ function openDetail(id){
       ${row('道氏理論', j([ctxOf(t), t.dowStructure, t.dowPhase]))}${row('葛蘭碧', j([gv && gv[1].replace('　','：'), t.granvilleMA]))}
       ${row('均線', j([t.pos20 && '價格在 20MA ' + (t.pos20==='上'?'上方':'下方'), t.pos100 && '價格在 100MA ' + (t.pos100==='上'?'上方':'下方'), t.ma20dir && '20MA ' + t.ma20dir, t.ma100dir && '100MA ' + t.ma100dir, t.maEvent]))}
     </dl>${t.entryNote ? `<p style="white-space:pre-wrap;margin:10px 0 0">${esc(t.entryNote)}</p>` : ''}</div>
+    ${t.routine ? `<div class="panel" style="margin-top:12px"><h3>打擊流程</h3><dl class="kv num">
+      ${row('4H／1H', esc((t.routine.bias4h||'—') + '／' + (t.routine.bias1h||'—')))}
+      ${row('15 分鐘邊界', esc(`上 ${t.routine.upper ?? '—'}／下 ${t.routine.lower ?? '—'}`))}
+      ${row('一壘', t.routine.edge === 'upper' ? '收在上邊界' : '收在下邊界')}
+      ${row('二壘', esc(t.routine.inertia || '慣性改變'))}
+      ${row('三壘', esc(t.routine.pattern))}
+      ${row('好球帶', esc(`${t.side==='short'?'上引線高點':'下引線低點'} ${t.routine.wick}，停損 ±2 tick（${t.routine.tick}）`))}
+    </dl></div>` : ''}
     ${t.chartExit ? `<div class="panel" style="margin-top:12px"><h3>出場 K 線圖</h3>${chartView(t.chartExit, t.marksExit)}</div>` : ''}
     ${t.notes ? `<div class="panel" style="margin-top:12px"><h3>復盤心得</h3><div style="white-space:pre-wrap;margin-top:6px">${esc(t.notes)}</div></div>` : ''}
     <div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:14px">${mainBtn}<button class="btn danger" data-dact="del" style="margin-left:auto">刪除</button></div>`;
@@ -998,8 +1007,345 @@ function viewStats(){
     ${groupTable('時段', list, t => t.session)}
     ${groupTable('照計畫執行', list, t => t.followedPlan === 'yes' ? '有照計畫' : t.followedPlan === 'no' ? '沒照計畫' : '')}
     ${groupTable('出場原因', list, t => t.exitReason)}
+    ${groupTable('打擊：三壘標準圖', list.filter(t => t.routine), t => t.routine.pattern, '只統計從「打擊」頁揮棒建立的交易。')}
+    ${groupTable('打擊：順逆 1 小時多空', list.filter(t => t.routine), t => { const b = t.routine.bias1h; if (!b || b === '盤整') return '1H 盤整'; return (t.side !== 'short') === (b === '多') ? '順 1H 方向' : '逆 1H 方向'; })}
     ${groupTable('商品', list, t => t.symbol)}
   </div>`;
+}
+
+/* ================= 打擊（當沖下單流程） =================
+ * 把當沖下單動作做成棒球流程：
+ *   熱身：關鍵價位（TPO、前一日開高低收、超級趨勢）＋ 4H／1H 多空
+ *   一壘：價格收線到 15 分鐘上下邊界
+ *   二壘：1 分鐘慣性改變
+ *   三壘：1 分鐘出現標準圖（破底翻／假突破／實體 K 突破邊界回測）且走勢慣性正確
+ *   打擊：前一根 K 有引線（做多下引線、做空上引線）＝好球帶 → 揮棒（下單、自動算停損停利）
+ * 當天的盤前設定與壘包狀態存在這台裝置的 localStorage（tj-play），揮棒後會建立一筆「持倉中」的交易（會同步）。
+ */
+const PLAY_KEY = 'tj-play';
+const TICK_DEFAULTS = {ES:0.25, MES:0.25, NQ:0.25, MNQ:0.25, YM:1, MYM:1, RTY:0.1, M2K:0.1, CL:0.01, MCL:0.01, GC:0.1, MGC:0.1, BTC:0.1, ETH:0.01};
+const INERTIA_OPTS = ['高點降低 → 高點墊高（轉多）','低點墊高 → 低點降低（轉空）','下跌力道減弱，開始走平','上漲力道減弱，開始走平'];
+const STD_PATTERNS = [
+  ['破底翻','破底翻','跌破下緣後快速站回'],
+  ['假突破','假突破','突破後無法站穩、收回邊界內'],
+  ['突破回測','實體 K 突破＋回測','實體 K 收在邊界外，回測不破']
+];
+const LEVEL_FIELDS = [
+  ['TPO', [['tpoPoc','POC'],['tpoVah','VAH'],['tpoVal','VAL']]],
+  ['前一日', [['pdO','開'],['pdH','高'],['pdL','低'],['pdC','收']]],
+  ['超級趨勢', [['st','價位']]]
+];
+const todayStr = () => { const d = new Date(); return `${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())}`; };
+function tickFor(sym){
+  const u = String(sym||'').toUpperCase();
+  const k = Object.keys(TICK_DEFAULTS).filter(x => u.startsWith(x)).sort((a,b) => b.length - a.length)[0];
+  return k ? TICK_DEFAULTS[k] : 0.01;
+}
+function blankPlay(prev){
+  const sym = prev && prev.symbol || 'MNQ';
+  return {date: todayStr(), symbol: sym, tick: prev && isNum(prev.tick) ? prev.tick : tickFor(sym),
+    levels:{}, bias4h:'', bias1h:'', upper:'', lower:'',
+    first:null, second:null, third:null, zone:{}, outs:0, inning:1, swings:0, log:[]};
+}
+let P = null;
+function loadPlay(){
+  const saved = LS.get(PLAY_KEY, null);
+  if (!saved) P = blankPlay();
+  else if (saved.date !== todayStr()) P = blankPlay(saved);   // 新的一天：清空盤前設定與壘包，保留商品
+  else P = {...blankPlay(saved), ...saved};
+  return P;
+}
+const savePlay = () => LS.set(PLAY_KEY, P);
+const warmDone = () => !!(P.bias4h && P.bias1h);
+const edgesSet = () => isNum(P.upper) && isNum(P.lower) && +P.upper > +P.lower;
+const atBase = () => P.third ? 3 : P.second ? 2 : P.first ? 1 : 0;
+function defaultSide(pattern, edge){
+  if (pattern === '破底翻') return 'long';
+  if (pattern === '假突破') return edge === 'upper' ? 'short' : 'long';
+  if (pattern === '突破回測') return edge === 'upper' ? 'long' : 'short';
+  return 'long';
+}
+const sideOf = () => P.third ? P.third.side : 'long';
+const roundTick = (x, t) => { const n = Math.round(x / t) * t; return +n.toFixed(6); };
+function zoneCalc(){
+  const z = P.zone || {}, long = sideOf() === 'long', t = +P.tick > 0 ? +P.tick : 0.25, min = minRR();
+  const wick = long ? z.wickLow : z.wickHigh;
+  const stop = isNum(wick) ? roundTick(long ? +wick - 2*t : +wick + 2*t, t) : null;
+  const entry = isNum(z.entry) ? +z.entry : null;
+  let autoTarget = null, valid = false;
+  if (stop !== null && entry !== null){
+    valid = long ? entry > stop : entry < stop;
+    if (valid) autoTarget = roundTick(long ? entry + min * (entry - stop) : entry - min * (stop - entry), t);
+  }
+  const target = isNum(z.target) ? +z.target : autoTarget;
+  let rr = null;
+  if (valid && target !== null){ const r = Math.abs(entry - stop), w = long ? target - entry : entry - target; rr = w > 0 ? w / r : 0; }
+  const ok = !!(z.wickOk && valid && rr !== null && rr >= min - 1e-9 && isNum(z.qty) && +z.qty > 0);
+  return {long, t, stop, entry, target, autoTarget, rr, valid, ok, min, wick};
+}
+function plogAdd(result, note){
+  P.log = [{time: nowLocal(), result, base: atBase(), note: note || ''}, ...(P.log || [])].slice(0, 30);
+}
+
+/* ---------- 畫面 ---------- */
+function diamondSVG(){
+  const b = atBase(), batting = b === 3;
+  const base = (x, y, on, label) => `<g><rect x="${x-11}" y="${y-11}" width="22" height="22" rx="3" transform="rotate(45 ${x} ${y})"
+      fill="${on ? 'var(--up-fill)' : 'var(--surface)'}" stroke="${on ? 'var(--up-fill)' : 'var(--line)'}" stroke-width="2.5"/>
+      <text x="${x}" y="${y + 32}" text-anchor="middle" class="dlabel">${label}</text></g>`;
+  const runner = b ? (() => { const pos = [null,[170,100],[110,40],[50,100]][b]; return `<circle cx="${pos[0]}" cy="${pos[1]}" r="8" class="runner"/>`; })() : '';
+  return `<svg viewBox="0 0 220 190" class="diamond" role="img" aria-label="目前${b ? ['', '一壘', '二壘', '三壘'][b] + '有人' : '無人在壘'}">
+    <path d="M110 160 L170 100 L110 40 L50 100 Z" fill="var(--surface2)" stroke="var(--line)" stroke-width="2"/>
+    <path d="M110 160 L170 100" stroke="${b>=1?'var(--up-fill)':'transparent'}" stroke-width="4" stroke-linecap="round"/>
+    <path d="M170 100 L110 40" stroke="${b>=2?'var(--up-fill)':'transparent'}" stroke-width="4" stroke-linecap="round"/>
+    <path d="M110 40 L50 100" stroke="${b>=3?'var(--up-fill)':'transparent'}" stroke-width="4" stroke-linecap="round"/>
+    ${base(170,100,b>=1,'一壘')}${base(110,40,b>=2,'二壘')}${base(50,100,b>=3,'三壘')}
+    <path d="M98 154 h24 v10 l-12 10 l-12 -10 z" fill="${batting ? 'var(--primary)' : 'var(--surface)'}" stroke="${batting ? 'var(--primary)' : 'var(--line)'}" stroke-width="2.5"/>
+    ${runner}
+  </svg>`;
+}
+function scoreboard(){
+  const b = atBase();
+  const msg = !warmDone() ? '先完成熱身：設定關鍵價位和 4H／1H 多空'
+    : b === 0 ? (edgesSet() ? '等價格收線到 15 分鐘上下邊界' : '設定 15 分鐘上下邊界')
+    : b === 1 ? '一壘有人：盯 1 分鐘慣性有沒有改變'
+    : b === 2 ? '二壘有人：等 1 分鐘標準圖出現'
+    : '輪到你上場打擊：找好球帶';
+  const outs = [0,1,2].map(i => `<i class="${i < (P.outs||0) ? 'on' : ''}"></i>`).join('');
+  return `<section class="score">
+    <div class="sbtop"><span class="sbsym">${esc(P.symbol || '—')}</span><span class="hint">${esc(P.date)}　第 ${P.inning||1} 局</span></div>
+    <div class="sbmain">${diamondSVG()}
+      <div class="sbside">
+        <div class="sbrow"><span class="hint">出局</span><span class="outs">${outs}</span></div>
+        <div class="sbrow"><span class="hint">今日揮棒</span><b class="num">${P.swings||0}</b></div>
+        <div class="sbrow"><span class="hint">4H／1H</span><b>${esc(P.bias4h||'—')}／${esc(P.bias1h||'—')}</b></div>
+      </div>
+    </div>
+    <div class="sbmsg" id="sbmsg">${msg}</div>
+  </section>`;
+}
+function stageCard(n, title, state, body, summary){
+  // state: locked | active | done
+  return `<section class="stage ${state}" data-stage="${n}">
+    <header><span class="sn">${n === 0 ? '熱' : n === 4 ? '打' : n}</span><h3>${title}</h3>
+      ${state === 'done' ? `<span class="sdone">✓</span>${n > 0 ? `<button type="button" class="btn sm ghost" data-pact="back" data-to="${n}">退回</button>` : `<button type="button" class="btn sm ghost" data-pact="warmtoggle">${P._warmOpen ? '收合' : '修改'}</button>`}` : ''}
+      ${state === 'locked' ? '<span class="hint">尚未輪到</span>' : ''}
+    </header>
+    ${state === 'done' && summary ? `<div class="ssum">${summary}</div>` : ''}
+    ${state === 'active' || (n === 0 && P._warmOpen) ? `<div class="sbody">${body}</div>` : ''}
+  </section>`;
+}
+function pinp(key, val, extra){ return `<input type="number" inputmode="decimal" step="any" data-pk="${key}" value="${esc(val ?? '')}" ${extra||''}>`; }
+function pseg(key, opts, val){
+  return `<div class="seg" role="radiogroup">${opts.map(o => { const [v,l] = Array.isArray(o) ? o : [o,o];
+    return `<label><input type="radio" name="p_${key}" data-pk="${key}" value="${esc(v)}" ${String(v)===String(val??'')?'checked':''}><span>${esc(l)}</span></label>`; }).join('')}</div>`;
+}
+function warmBody(){
+  const L = P.levels || {};
+  return `<div class="fg">
+      <label class="f"><span>商品</span><input type="text" data-pk="symbol" value="${esc(P.symbol)}" autocapitalize="characters" autocomplete="off"></label>
+      <label class="f"><span>最小跳動（tick）</span>${pinp('tick', P.tick)}</label>
+    </div>
+    ${LEVEL_FIELDS.map(([g, fs]) => `<h4>${g}</h4><div class="fg lv">${fs.map(([k,l]) => `<label class="f"><span>${l}</span>${pinp('lv.'+k, L[k])}</label>`).join('')}</div>`).join('')}
+    <div class="fg" style="margin-top:12px">
+      <div class="f"><span>4 小時多空</span>${pseg('bias4h', ['多','空','盤整'], P.bias4h)}</div>
+      <div class="f"><span>1 小時多空</span>${pseg('bias1h', ['多','空','盤整'], P.bias1h)}</div>
+    </div>
+    <p class="hint" id="warmHint">${warmDone() ? '熱身完成，關鍵價位整天都會保留。' : '4H 和 1H 多空都選好，才能開始等一壘。'}</p>`;
+}
+function levelsBrief(){
+  const L = P.levels || {}, all = LEVEL_FIELDS.flatMap(([g, fs]) => fs.map(([k,l]) => [g === '超級趨勢' ? '超級趨勢' : `${g} ${l}`, L[k]])).filter(([,v]) => isNum(v));
+  if (!all.length) return '';
+  all.sort((a,b) => +b[1] - +a[1]);
+  return `<div class="lvlist">${all.map(([l,v]) => `<span><b class="num">${esc(v)}</b> ${esc(l)}</span>`).join('')}</div>`;
+}
+function firstBody(){
+  return `<div class="fg">
+      <label class="f"><span>15 分鐘上邊界</span>${pinp('upper', P.upper)}</label>
+      <label class="f"><span>15 分鐘下邊界</span>${pinp('lower', P.lower)}</label>
+    </div>
+    ${levelsBrief()}
+    <p class="hint">價格<b>收線</b>到邊界才算上壘，盤中碰到不算。</p>
+    <div class="pact">
+      <button type="button" class="btn primary" data-pact="first" data-edge="upper">收在上邊界 → 上一壘</button>
+      <button type="button" class="btn primary" data-pact="first" data-edge="lower">收在下邊界 → 上一壘</button>
+    </div>`;
+}
+function secondBody(){
+  return `<label class="f"><span>1 分鐘慣性怎麼改變</span><select data-pk="inertia"><option value="">選擇或略過</option>${INERTIA_OPTS.map(o => `<option ${P._inertia===o?'selected':''}>${esc(o)}</option>`).join('')}</select></label>
+    <div class="pact"><button type="button" class="btn primary" data-pact="second">慣性改變了 → 上二壘</button>${outBtn()}</div>`;
+}
+function thirdBody(){
+  const pat = P._pattern || '', side = P._side || (pat ? defaultSide(pat, P.first && P.first.edge) : '');
+  return `<div class="f"><span>1 分鐘標準圖</span>
+      <div class="pats">${STD_PATTERNS.map(([v,l,d]) => `<label class="pat"><input type="radio" name="p_pattern" data-pk="pattern" value="${v}" ${pat===v?'checked':''}><span><b>${l}</b><small>${d}</small></span></label>`).join('')}</div></div>
+    <div class="f" style="margin-top:12px"><span>方向</span>${pseg('side', [['long','做多'],['short','做空']], side)}</div>
+    <label class="chk"><input type="checkbox" data-pk="trendOk" ${P._trendOk?'checked':''}><span>整個走勢的慣性是正確的</span></label>
+    ${side && P.bias1h && ((side === 'long' && P.bias1h === '空') || (side === 'short' && P.bias1h === '多')) ? '<p class="warn">這個方向和 1 小時多空相反，確認一下是不是逆勢單。</p>' : ''}
+    <div class="pact"><button type="button" class="btn primary" data-pact="third">標準圖出現 → 上三壘</button>${outBtn()}</div>`;
+}
+function strikeSVG(c){
+  if (!(c.valid && c.target !== null)) return '';
+  const prices = [c.target, c.entry, c.stop], hi = Math.max(...prices), lo = Math.min(...prices), span = (hi - lo) || 1;
+  const H = 220, pad0 = 16, y = v => pad0 + (hi - v) / span * (H - 2*pad0);
+  const yT = y(c.target), yE = y(c.entry), yS = y(c.stop);
+  const lbl = (yy, t, v, cl) => `<text x="150" y="${yy+4}" class="${cl}">${t} ${v}</text>`;
+  return `<svg viewBox="0 0 260 ${H}" class="szone" role="img" aria-label="好球帶：停利 ${c.target}，進場 ${c.entry}，停損 ${c.stop}">
+    <rect x="30" y="${Math.min(yT,yE)}" width="100" height="${Math.abs(yE-yT)}" rx="6" fill="var(--up-fill)" opacity=".28"/>
+    <rect x="30" y="${Math.min(yS,yE)}" width="100" height="${Math.abs(yE-yS)}" rx="6" fill="var(--down-fill)" opacity=".35"/>
+    <line x1="22" x2="138" y1="${yE}" y2="${yE}" stroke="var(--primary)" stroke-width="3"/>
+    <line x1="22" x2="138" y1="${yT}" y2="${yT}" stroke="var(--up-fill)" stroke-width="2" stroke-dasharray="5 4"/>
+    <line x1="22" x2="138" y1="${yS}" y2="${yS}" stroke="var(--down-fill)" stroke-width="2" stroke-dasharray="5 4"/>
+    ${lbl(yT,'停利',c.target,'up')}${lbl(yE,'進場',c.entry,'')}${lbl(yS,'停損',c.stop,'down')}
+  </svg>`;
+}
+function batBody(){
+  const z = P.zone || {}, c = zoneCalc(), long = c.long;
+  return `<div class="batside"><span class="side ${long?'long':'short'}">${long?'做多':'做空'}</span><span class="hint">${esc(P.third.pattern)}</span></div>
+    <label class="chk big"><input type="checkbox" data-pk="z.wickOk" ${z.wickOk?'checked':''}><span>前一根 K 線有${long?'<b>下引線</b>':'<b>上引線</b>'}（躲在別人後面下單）</span></label>
+    <div class="fg">
+      <label class="f"><span>引線 K 的${long?'最低點':'最高點'}</span>${pinp(long?'z.wickLow':'z.wickHigh', long?z.wickLow:z.wickHigh)}</label>
+      <label class="f"><span>進場價</span>${pinp('z.entry', z.entry)}</label>
+      <label class="f"><span>停利價（留空＝${minRR()}：1）</span>${pinp('z.target', z.target, 'id="pTarget"')}</label>
+      <label class="f"><span>數量（口）</span>${pinp('z.qty', z.qty ?? 1)}</label>
+    </div>
+    <div id="zoneLive"></div>
+    <div class="pact"><button type="button" class="btn primary swing" data-pact="swing">揮棒！下單</button>${outBtn('不揮棒（出局）')}</div>`;
+}
+function zoneLiveHTML(){
+  const c = zoneCalc(), z = P.zone || {};
+  const lines = [];
+  lines.push(`<div class="calcbox num"><span>停損 <b class="down">${c.stop ?? '—'}</b></span><span class="hint">${c.long?'低點往下':'高點往上'} 2 tick（${c.t}）</span>
+    <span>停利 <b class="up">${c.target ?? '—'}</b></span><span>盈虧比 <b class="${c.rr !== null && c.rr >= c.min - 1e-9 ? 'up' : 'down'}">${c.rr !== null ? fmtRatio(c.rr) + '：1' : '—'}</b></span></div>`);
+  const why = [];
+  if (!z.wickOk) why.push(`還沒確認前一根 K 的${c.long?'下':'上'}引線`);
+  if (c.stop !== null && c.entry !== null && !c.valid) why.push(c.long ? '進場價要高於停損價' : '進場價要低於停損價');
+  if (c.rr !== null && c.rr < c.min - 1e-9) why.push(`盈虧比未達 ${c.min}：1，這球不是好球`);
+  if (!(isNum(z.qty) && +z.qty > 0)) why.push('請填數量');
+  if (c.stop === null || c.entry === null) why.push('填入引線 K 的價位和進場價');
+  return lines.join('') + strikeSVG(c) + (why.length ? `<p class="warn">${why[0]}</p>` : `<p class="okmsg">好球！可以揮棒</p>`);
+}
+function outBtn(label){ return `<button type="button" class="btn ghost" data-pact="out">${label || '這球不打（出局）'}</button>`; }
+function playLog(){
+  const L = (P.log || []).slice(0, 8);
+  if (!L.length) return '';
+  const BN = ['本壘','一壘','二壘','三壘'];
+  return `<h2>今日紀錄</h2><div class="panel plog">${L.map(x => `<div><span class="hint num">${esc(String(x.time).slice(11))}</span>
+    ${x.result === 'swing' ? `<b class="up">揮棒</b>` : `<b class="down">在${BN[x.base] || ''}出局</b>`}<span>${esc(x.note)}</span></div>`).join('')}</div>`;
+}
+function viewPlay(){
+  if (!P) loadPlay();
+  const b = atBase(), warm = warmDone();
+  const st = n => n === 0 ? (warm ? 'done' : 'active')
+    : !warm ? 'locked'
+    : n <= b ? 'done' : n === b + 1 ? 'active' : 'locked';
+  const f = P.first, s = P.second, t = P.third;
+  return `<h2>打擊練習 <small class="hint">當沖下單流程</small></h2>
+  ${scoreboard()}
+  ${stageCard(0, '熱身：關鍵價位與多空', st(0), warmBody(), `4H <b>${esc(P.bias4h)}</b>、1H <b>${esc(P.bias1h)}</b>，tick ${esc(P.tick)}${levelsBrief()}`)}
+  ${stageCard(1, '一壘：價格收到 15 分鐘邊界', st(1), firstBody(), f && `收在<b>${f.edge === 'upper' ? '上邊界 ' + esc(P.upper) : '下邊界 ' + esc(P.lower)}</b>　<span class="hint">${esc(String(f.time).slice(11))}</span>`)}
+  ${stageCard(2, '二壘：1 分鐘慣性改變', st(2), secondBody(), s && `${esc(s.note || '慣性已改變')}　<span class="hint">${esc(String(s.time).slice(11))}</span>`)}
+  ${stageCard(3, '三壘：1 分鐘標準圖', st(3), thirdBody(), t && `<b>${esc(t.pattern)}</b>，${t.side === 'long' ? '做多' : '做空'}`)}
+  ${stageCard(4, '上場打擊：好球帶與揮棒', b === 3 && warm ? 'active' : 'locked', b === 3 && warm ? batBody() : '')}
+  <div class="pact" style="margin-top:14px">${b > 0 ? '<button type="button" class="btn ghost" data-pact="clear">清空壘包</button>' : ''}<button type="button" class="btn ghost" data-pact="newday">重設今日盤前設定</button></div>
+  ${playLog()}`;
+}
+function updatePlayLive(){
+  const zl = $('#zoneLive'); if (zl) zl.innerHTML = zoneLiveHTML();
+  const sw = document.querySelector('[data-pact="swing"]'); if (sw) sw.disabled = !zoneCalc().ok;
+  document.querySelectorAll('[data-pact="first"]').forEach(x => x.disabled = !edgesSet());
+  const th = document.querySelector('[data-pact="third"]'); if (th) th.disabled = !(P._pattern && P._trendOk);
+  const tg = $('#pTarget'); if (tg && !isNum((P.zone||{}).target)){ const c = zoneCalc(); tg.placeholder = c.autoTarget ?? ''; }
+  const wh = $('#warmHint'); if (wh) wh.textContent = warmDone() ? '熱身完成，關鍵價位整天都會保留。' : '4H 和 1H 多空都選好，才能開始等一壘。';
+}
+function rerenderPlay(){ const y = window.scrollY; $('#app').innerHTML = viewPlay(); updatePlayLive(); window.scrollTo(0, y); }
+
+/* ---------- 事件 ---------- */
+function onPlayInput(e){
+  if (S.view !== 'play') return;
+  const el = e.target, k = el.dataset && el.dataset.pk; if (!k) return;
+  if (el.type === 'radio' && !el.checked) return;
+  let v = el.type === 'checkbox' ? el.checked : el.value;
+  if (el.type === 'number') v = v === '' ? '' : +v;
+  const wasWarm = warmDone();
+  if (k.startsWith('lv.')){ P.levels = {...(P.levels||{}), [k.slice(3)]: v}; }
+  else if (k.startsWith('z.')){ P.zone = {...(P.zone||{}), [k.slice(2)]: v}; }
+  else if (k === 'symbol'){ P.symbol = String(v).toUpperCase(); const t = tickFor(P.symbol); P.tick = t; const ti = document.querySelector('[data-pk="tick"]'); if (ti) ti.value = t; }
+  else if (k === 'inertia') P._inertia = v;
+  else if (k === 'pattern'){ P._pattern = v; P._side = defaultSide(v, P.first && P.first.edge); savePlay(); rerenderPlay(); return; }
+  else if (k === 'side'){ P._side = v; savePlay(); rerenderPlay(); return; }
+  else if (k === 'trendOk') P._trendOk = v;
+  else P[k] = v;
+  savePlay();
+  if (warmDone() !== wasWarm || (k === 'bias1h' && P.third)) { if (warmDone() && !wasWarm) P._warmOpen = false; savePlay(); rerenderPlay(); return; }
+  if (k === 'bias4h' || k === 'bias1h' || k === 'symbol'){ const sb = document.querySelector('.score'); if (sb) sb.outerHTML = scoreboard(); }
+  updatePlayLive();
+}
+$('#app').addEventListener('input', e => { if (e.target.type !== 'radio' && e.target.type !== 'checkbox') onPlayInput(e); });
+$('#app').addEventListener('change', e => { if (e.target.type === 'radio' || e.target.type === 'checkbox' || e.target.tagName === 'SELECT') onPlayInput(e); });
+$('#app').addEventListener('click', async e => {
+  if (S.view !== 'play') return;
+  const a = e.target.closest('[data-pact]'); if (!a || a.disabled) return;
+  const act = a.dataset.pact;
+  if (act === 'first'){ if (!edgesSet()){ toast('上邊界要高於下邊界'); return; } P.first = {edge: a.dataset.edge, time: nowLocal()}; toast('安打！上一壘'); }
+  if (act === 'second'){ P.second = {note: P._inertia || '', time: nowLocal()}; toast('推進到二壘'); }
+  if (act === 'third'){
+    if (!P._pattern){ toast('先選擇標準圖'); return; }
+    if (!P._trendOk){ toast('確認走勢慣性正確'); return; }
+    P.third = {pattern: P._pattern, side: P._side || defaultSide(P._pattern, P.first && P.first.edge), time: nowLocal()};
+    P.zone = {qty: (P.zone && P.zone.qty) || 1}; toast('上三壘，輪到你打擊');
+  }
+  if (act === 'back'){
+    const to = +a.dataset.to;   // 退回到這一壘之前
+    if (to <= 1) P.first = null;
+    if (to <= 2) P.second = null;
+    if (to <= 3){ P.third = null; }
+  }
+  if (act === 'out'){
+    if (a.dataset.confirm !== '1'){ a.dataset.confirm = '1'; a.textContent = '再按一次確認出局'; setTimeout(() => { if (a.isConnected){ a.dataset.confirm = ''; a.textContent = '這球不打（出局）'; } }, 4000); return; }
+    plogAdd('out', ['','價格到邊界後沒有延續','慣性改變但沒出現標準圖','沒有好球帶或盈虧比不足'][atBase()] || '');
+    P.outs = (P.outs || 0) + 1;
+    clearBases();
+    if (P.outs >= 3){ P.outs = 0; P.inning = (P.inning || 1) + 1; toast(`三出局，換第 ${P.inning} 局`); } else toast(`出局，${P.outs} 出局`);
+  }
+  if (act === 'clear'){ clearBases(); }
+  if (act === 'warmtoggle'){ P._warmOpen = !P._warmOpen; }
+  if (act === 'newday'){
+    if (a.dataset.confirm !== '1'){ a.dataset.confirm = '1'; a.textContent = '再按一次確認重設'; return; }
+    P = blankPlay(P); toast('已重設今日盤前設定');
+  }
+  if (act === 'swing'){ await swing(); return; }
+  savePlay(); rerenderPlay();
+});
+function clearBases(){ P.first = P.second = P.third = null; P.zone = {qty: (P.zone && P.zone.qty) || 1}; P._pattern = ''; P._side = ''; P._trendOk = false; P._inertia = ''; }
+async function swing(){
+  const c = zoneCalc(); if (!c.ok){ toast('還不是好球'); return; }
+  const p = findPreset(P.symbol), z = P.zone, L = P.levels || {};
+  const ctx = P.bias4h === '多' ? '多頭' : P.bias4h === '空' ? '空頭' : '盤整';
+  const routine = {
+    date: P.date, bias4h: P.bias4h, bias1h: P.bias1h, levels: {...L}, upper: P.upper, lower: P.lower,
+    edge: P.first.edge, inertia: P.second.note || '', pattern: P.third.pattern, trendOk: true,
+    wick: c.wick, tick: c.t, times: {first: P.first.time, second: P.second.time, third: P.third.time}
+  };
+  const t = {
+    symbol: P.symbol, side: c.long ? 'long' : 'short', status: 'open',
+    obsTime: P.first.time, entryTime: nowLocal(), obsTf: '15分', entryTf: '1分', context: ctx,
+    entryPrice: c.entry, stop: c.stop, target: c.target, qty: +z.qty,
+    pointValue: p ? p.pv : '', feeMode: p ? p.mode : 'fixed', feeRate: p ? p.fee : '',
+    entryNote: `打擊流程：${P.first.edge === 'upper' ? '上' : '下'}邊界 → ${P.second.note || '慣性改變'} → ${P.third.pattern} → 前一根 K ${c.long ? '下' : '上'}引線，停損設在${c.long ? '低點下' : '高點上'} 2 tick`,
+    marksEntry: [], marksExit: [], routine
+  };
+  const btn = document.querySelector('[data-pact="swing"]'); if (btn){ btn.disabled = true; btn.textContent = '下單紀錄中…'; }
+  try{ const id = await saveTrade(t); t.id = id; }
+  catch(e){ toast('紀錄失敗，請再試一次'); if (btn){ btn.disabled = false; btn.textContent = '揮棒！下單'; } return; }
+  P.swings = (P.swings || 0) + 1;
+  plogAdd('swing', `${P.third.pattern}，${c.long ? '做多' : '做空'} ${c.entry}／停損 ${c.stop}／停利 ${c.target}`);
+  clearBases(); savePlay(); rerenderPlay();
+  toast('揮棒！已記錄為持倉中的交易');
+  const sb = document.querySelector('.score');
+  if (sb && t.id){ const tip = document.createElement('div'); tip.className = 'panel swingdone';
+    tip.innerHTML = `<b>已建立交易</b><span class="hint">平倉後到「交易」裡完成復盤。</span><button type="button" class="btn sm primary" id="openSwung">查看這筆</button>`;
+    sb.after(tip); $('#openSwung').onclick = () => openDetail(t.id); }
 }
 
 /* ================= 設定 ================= */

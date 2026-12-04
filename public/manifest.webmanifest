@@ -21,6 +21,7 @@
   ],
   "shortcuts": [
     { "name": "新增交易", "url": "/new", "icons": [{ "src": "/icons/icon-192.png", "sizes": "192x192", "type": "image/png" }] },
+    { "name": "打擊（當沖流程）", "url": "/play", "icons": [{ "src": "/icons/icon-192.png", "sizes": "192x192", "type": "image/png" }] },
     { "name": "策略分析", "url": "/stats", "icons": [{ "src": "/icons/icon-192.png", "sizes": "192x192", "type": "image/png" }] }
   ]
 }

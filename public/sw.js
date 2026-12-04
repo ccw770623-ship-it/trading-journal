@@ -6,7 +6,7 @@
  * - 所有頁面網址（/、/trades、/new、/stats、/settings）離線時都回傳 index.html
  * 修改快取清單時，把 CACHE_VERSION 加 1。
  */
-const CACHE_VERSION = 'tj-v2';
+const CACHE_VERSION = 'tj-v3';
 const APP_SHELL = [
   '/',
   '/index.html',
